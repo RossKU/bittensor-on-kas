@@ -22,13 +22,14 @@ This design eliminates five layers of complexity present in Bittensor: validator
 
 ### 1.1 The Problem with Validator-Based AI Networks
 
-Decentralized AI networks like Bittensor face a fundamental problem: **how do you verify that AI inference was performed correctly?** Bittensor's answer is to have validators—staked network participants—evaluate the quality of responses from miners (compute providers). This introduces several issues:
+Decentralized AI networks like Bittensor face a fundamental problem: **how do you verify that AI inference was performed correctly?** Bittensor's answer is to have validators—staked network participants—evaluate the quality of responses from miners (compute providers). Despite significant protocol evolution (Dynamic TAO in Feb 2025, Taoflow emissions in Nov 2025, first halving in Dec 2025), the fundamental validator dependency remains. This introduces several issues:
 
-1. **Subjectivity**: Validators run evaluation functions (Python code) and assign subjective scores. Different validators may assess the same output differently.
-2. **Collusion**: Validators can coordinate to inflate scores for favored miners, or miners and validators can collude to extract rewards.
-3. **Centralization pressure**: Each subnet supports at most 64 validators. With staking requirements, validation concentrates among wealthy participants.
-4. **Rent-seeking**: Validators extract fees for a role that is purely evaluative—they perform no useful computation. In Bittensor, validators consume approximately 18% of emissions.
+1. **Subjectivity**: Validators run evaluation functions (Python code) and assign subjective scores. Different validators may assess the same output differently. Commit-reveal mechanisms (added in v7.3.0) mitigate weight-copying but do not eliminate subjectivity.
+2. **Collusion**: Validators can coordinate to inflate scores for favored miners, or miners and validators can collude to extract rewards. Yuma Consensus resists collusion up to 50% of validator stake, but this is an economic guarantee, not a mathematical one.
+3. **Centralization pressure**: Each subnet supports up to 64 validators (configurable). With staking requirements, validation concentrates among wealthy participants. Over 62% of TAO is held by insiders and early participants.
+4. **Rent-seeking**: Validators extract fees for a role that is purely evaluative—they perform no useful computation. Validators absorb approximately **33% of subnet emissions** (~150,000 TAO), while subnet projects receive no direct protocol revenue.
 5. **Yuma Consensus overhead**: A custom consensus mechanism (Yuma Consensus) is needed to aggregate validator weights, handle disagreements, and distribute rewards. This adds protocol complexity and attack surface.
+6. **Token complexity**: Post-dTAO, each subnet has its own Alpha token (128+ tokens across the network), creating liquidity fragmentation and speculative dynamics that distract from the core AI compute mission.
 
 ### 1.2 The ZK Alternative
 
@@ -98,7 +99,25 @@ The common objection is: "Surely some outputs need subjective evaluation?" We ad
 
 **Multiple competing outputs**: In Bittensor, validators compare outputs from multiple miners. This is unnecessary when correctness is provable. The client selects a single node, receives a provably correct result, and pays. If the client wants multiple outputs, they submit multiple queries.
 
-**Conclusion**: For any evaluation criterion that can be expressed as code, a ZK circuit can replace a validator. Bittensor's validators are needed precisely because Bittensor has no ZK proving infrastructure—they are a workaround, not a feature.
+**Conclusion**: For any evaluation criterion that can be expressed as code, a ZK circuit can replace a validator.
+
+**Note on Bittensor's ZK efforts**: Bittensor's Subnet 2 (DSperse/Omron) operates a zkML proving network with 300M+ proofs generated, and has introduced "Proof-of-Weights" requiring validators to submit ZK proofs alongside weight submissions. However, these are application-layer services running on top of the validator model—they do not replace validators or Yuma Consensus. The fundamental architecture remains validator-dependent.
+
+### 2.4 What ZK Proofs Do Not Prove
+
+A critical distinction: **a ZK proof of inference proves computational correctness, not model quality**. The proof that `M(X) = Y` given `commit(M)` is an irrefutable statement that model M produced output Y for input X. It says nothing about whether:
+
+- M is a well-trained model (it could be garbage)
+- Y is factually correct (hallucinations are "correctly computed")
+- M is the right model for the task
+
+This is a fundamental limitation recognized in the zkML literature [11]. The protocol addresses it through **layered verification**:
+
+1. **Computational integrity** (ZK proof): The inference was executed correctly on the committed model. This is the protocol's core guarantee.
+2. **Evaluation attestation** (at subnet registration): The subnet owner publishes ZK proofs of model performance on agreed-upon benchmarks (e.g., "This model achieves 95% accuracy on ImageNet-1K"). These are verifiable claims about model quality, aggregated from many inference proofs across a benchmark dataset.
+3. **Reputation** (on-chain, automatic): Clients observe success rates, response times, and total earnings. Market forces eliminate low-quality subnets.
+
+No single cryptographic mechanism can close the gap between "correctly computed" and "useful." This parallels the distinction in formal verification between "the program matches the specification" and "the specification is correct." The protocol's contribution is making layer (1) trustless; layers (2) and (3) provide practical quality assurance.
 
 ---
 
@@ -158,18 +177,32 @@ A subnet encapsulates one AI model and its associated verification circuit. The 
 
 ```
 Subnet = {
-    subnet_id:         Hash,      // Unique identifier
-    model_commitment:  Hash,      // Hash of model parameters (weights)
-    circuit_id:        Hash,      // ZK circuit for inference + evaluation
-    price_per_query:   u64,       // Minimum price in sompi (1 KAS = 10^8 sompi)
-    owner:             Address,   // Subnet owner's Kaspa address
-    owner_fee_pct:     u8,        // Owner fee percentage (e.g., 5%)
-    max_nodes:         u16,       // Maximum registered compute nodes
-    created_at:        u64,       // Registration DAA score
+    subnet_id:           Hash,      // Unique identifier
+    model_commitment:    Hash,      // Polynomial commitment to quantized weights (see below)
+    circuit_id:          Hash,      // ZK circuit for inference + evaluation
+    quantization_scheme: u8,        // 0=INT8, 1=INT4, 2=FP16-to-fixed, ...
+    eval_attestation:    Hash,      // ZK proof of model performance on benchmark (§2.4)
+    price_per_query:     u64,       // Minimum price in sompi (1 KAS = 10^8 sompi)
+    owner:               Address,   // Subnet owner's Kaspa address
+    owner_fee_pct:       u8,        // Owner fee percentage (e.g., 5%)
+    max_nodes:           u16,       // Maximum registered compute nodes
+    created_at:          u64,       // Registration DAA score
 }
 ```
 
-**Model commitment**: The model owner publishes `H(weights)` on-chain. Compute nodes download the full weights off-chain and verify them against the commitment. The ZK proof binds the inference to this specific commitment—a node cannot substitute a different model.
+**Model commitment**: The commitment binds to the **quantized** model weights, not the original floating-point weights. This is architecturally mandatory: ZK circuits operate over finite fields (integers modulo a prime), and cannot represent IEEE-754 floating-point values. The quantization scheme (INT8, INT4, etc.) is recorded in the subnet metadata so all parties agree on the representation.
+
+The commitment scheme must be efficient for multi-gigabyte models. Simple hashing (`H(weights)`) is insufficient—it provides binding but not the algebraic structure needed for proof composition. The protocol uses a **polynomial commitment** compatible with Stwo's Circle STARK architecture:
+
+| Scheme | Trusted Setup | Verification Cost | Compatibility |
+|--------|--------------|-------------------|---------------|
+| **FRI-based** (native to Stwo) | No | O(log²n) | **Direct** — same prover stack |
+| Hyrax (Pedersen) | No | O(√n) | Requires adapter |
+| KZG | Yes | O(1) | Pairing-based, not STARK-native |
+
+**Recommendation**: FRI-based commitment, native to the Stwo prover. Model weights are encoded as evaluations of a polynomial over the M31 field; the commitment is the Merkle root of the FRI layers. This integrates directly with the inference proof without requiring a separate commitment verification circuit.
+
+**Evaluation attestation**: At subnet registration, the owner publishes a ZK proof demonstrating aggregate model performance on a public benchmark dataset (e.g., "accuracy ≥ 95% on CIFAR-10 test set"). This attestation is itself a bundle of inference proofs across the benchmark, aggregated into a single STARK proof. It does not guarantee real-world quality but provides a verifiable baseline (see §2.4).
 
 **Circuit ID**: Points to a published ZK circuit that encodes: (1) the inference computation itself, and (2) any quality evaluation criteria. The circuit is public and auditable.
 
@@ -247,6 +280,24 @@ Statement: "There exist model weights W such that:
 
 **Compatibility with LuminAIR**: Giza's LuminAIR framework—built on Stwo—converts ML computation graphs into polynomial constraints (AIR). This provides a direct path from ONNX model → Cairo program → STARK proof, with the entire pipeline operating over the same M31 field and Stwo prover that vProgs already targets.
 
+**Quantization requirement**: All zkML frameworks operate on fixed-point (integer) arithmetic over finite fields. Floating-point models must be quantized before commitment and proving. The quantization process:
+
+1. Model owner quantizes the trained FP32/FP16 model to INT8 or INT4 using calibration data
+2. Quantized weights are committed on-chain (see §4.1)
+3. Compute nodes download and verify the quantized weights against the commitment
+4. All inference and proof generation operates on the quantized model
+
+Accuracy impact is negligible for most architectures: < 0.01% for CNNs, < 0.1 perplexity increase for LLMs [3][4]. The ZK proof proves correct execution of the **quantized** model—not the original floating-point model. This is the model that clients are paying for.
+
+**Non-deterministic inference**: LLMs typically use sampling (temperature, top-p, top-k) for text generation, making output non-deterministic. Current zkML systems handle this as follows:
+
+- **Greedy decoding (temperature=0)**: Fully deterministic. The ZK proof covers the entire forward pass including argmax token selection. This is the only mode supported by all current zkML systems [3][12].
+- **Sampling-based generation**: The forward pass (logit computation) is deterministic and provable. The sampling step is stochastic. Two approaches exist:
+  - **Committed randomness**: The node commits to a random seed `r` before generation, then proves `M(X, r) = Y`. This makes sampling deterministic given the committed seed. No production implementation exists yet, but it is theoretically straightforward.
+  - **Logit proof + off-circuit sampling**: The ZK proof covers only the forward pass (proving the logit distribution). The client verifies that each output token falls within the top-k/top-p set implied by the proven logits. This is a simpler check that can be done outside the ZK circuit.
+
+For Phase 1 (classification, regression, embeddings), non-determinism is irrelevant—these models are inherently deterministic. For Phase 3 (LLMs), committed randomness or logit-level proofs will be required.
+
 ### 4.5 Reputation (Automatic, On-Chain)
 
 No validators are needed for reputation. The vProg automatically aggregates data from on-chain transactions:
@@ -295,13 +346,14 @@ Fee percentages are configurable per subnet (owner_fee_pct is set at subnet regi
 
 ### 5.3 Comparison with Bittensor Economics
 
-| Aspect | Bittensor | This Protocol |
-|--------|-----------|---------------|
-| Revenue source | TAO inflation (1 TAO/block) | Client payments only |
-| Token complexity | TAO + per-subnet Alpha tokens + AMM | KAS only |
-| Validator revenue | ~18% of emissions | 0% (no validators) |
-| Compute node revenue | ~41% of emissions (after validator cut) | 90%+ of client payment |
-| Economic attack surface | AMM manipulation, weight gaming | Limited to Sybil (mitigated by PoW) |
+| Aspect | Bittensor (post-halving, 2026) | This Protocol |
+|--------|-------------------------------|---------------|
+| Revenue source | TAO inflation (0.5 TAO/block, ~3,600 TAO/day) | Client payments only |
+| Token complexity | TAO + 128 per-subnet Alpha tokens | KAS only |
+| Emission allocation | Taoflow (net TAO inflow per subnet, EMA-smoothed) | N/A (no emissions) |
+| Validator revenue | ~33% of subnet emissions (~150,000 TAO) | 0% (no validators) |
+| Compute node revenue | Remainder after validator + owner cut | 90%+ of client payment |
+| Economic attack surface | Alpha token manipulation, weight gaming, liquidity fragmentation | Limited to Sybil (mitigated by PoW) |
 
 ---
 
@@ -396,31 +448,43 @@ Phase 3 depends on: (1) order-of-magnitude prover speedups (GPU acceleration, be
 
 ## 8. Comparison with Bittensor
 
-| Component | Bittensor | This Protocol |
-|-----------|-----------|---------------|
+This comparison reflects Bittensor's state as of early 2026, post-dTAO, post-Taoflow, and post-first-halving.
+
+| Component | Bittensor (2026) | This Protocol |
+|-----------|-----------------|---------------|
 | L1 chain | Substrate (custom chain) | Kaspa (existing PoW BlockDAG) |
-| Token | TAO + per-subnet Alpha | **KAS only** (no custom token) |
-| Validators | Required (max 64/subnet) | **None** (ZK proofs replace validators) |
-| Quality evaluation | Validator subjective scoring | **ZK proof = mathematical verification** |
-| Consensus | Yuma Consensus (weight aggregation) | **Not needed** (ZK proof validity = consensus) |
-| Staking | Required (Sybil resistance + weighting) | **Not needed** (PoW registration) |
-| Reward model | Inflationary (TAO emission) | **Fee-based** (client payments only) |
-| Trust model | N-of-M validator majority | **Mathematical** (ZK proof validity) |
+| Token | TAO + 128 per-subnet Alpha tokens | **KAS only** (no custom token) |
+| Validators | Required (up to 64/subnet, configurable) | **None** (ZK proofs replace validators) |
+| Quality evaluation | Validator subjective scoring (Yuma Consensus) | **ZK proof = computational integrity** + evaluation attestation |
+| Consensus | Yuma Consensus (stake-weighted, commit-reveal) | **Not needed** (ZK proof validity suffices) |
+| Emission model | Taoflow (net TAO inflow, EMA-smoothed) | N/A (no emissions) |
+| Staking | Required (TAO → subnet Alpha tokens) | **Not needed** (PoW registration) |
+| Reward model | Inflationary (0.5 TAO/block post-halving) | **Fee-based** (client payments only) |
+| Trust model | N-of-M validator majority (≤50% stake) | **Mathematical** (ZK proof validity) |
 | Compute execution | Subnet miners | **vProgs compute nodes** (GPU) |
-| Collusion resistance | Weak (validators can collude) | **Structural** (no validators to collude) |
-| Economic overhead | ~60% to validators + protocol | **< 10%** (owner fee + protocol fee) |
+| Collusion resistance | Economic (Yuma clipping, commit-reveal) | **Structural** (no validators to collude) |
+| Economic overhead | ~33% to validators | **< 10%** (owner fee + protocol fee) |
+| zkML integration | Subnet 2 (DSperse): 300M+ proofs, application-layer | **Protocol-native** (ZK proof is the settlement condition) |
 
 ### 8.1 What Bittensor Gets Right
 
-Bittensor correctly identified the market need: a decentralized marketplace for AI compute. Its subnet architecture (specialized markets for different model types) is sound. The proposal adopts and extends this concept.
+Bittensor correctly identified the market need: a decentralized marketplace for AI compute. Its subnet architecture (specialized markets for different model types) is sound and has scaled to 128 subnets. The Taoflow emission model (flow-based, scale-invariant) is a significant improvement over the original root-validator-controlled allocation. The proposal adopts and extends the subnet concept.
+
+Bittensor's Subnet 2 (DSperse/Omron) demonstrates that zkML is viable in production, with 300M+ proofs generated. Their "Proof-of-Weights" mechanism—requiring validators to submit ZK proofs alongside weight submissions—is a step toward ZK-based validation. However, it remains an add-on to the validator model, not a replacement.
 
 ### 8.2 What This Protocol Improves
 
-1. **Trustlessness**: ZK proof = consensus. No human in the evaluation loop.
-2. **Simplicity**: Eliminates 5 entire subsystems (validators, Yuma, staking, custom tokens, AMM).
-3. **Collusion immunity**: No validators means no collusion vector.
-4. **Capital efficiency**: No staking requirement. Revenue goes to computation, not capital lockup.
-5. **Integration**: Uses Kaspa's native KAS and existing consensus, rather than a purpose-built chain.
+1. **Trustlessness**: ZK proof provides computational integrity. No human in the evaluation loop. (With the caveat that computational correctness ≠ model quality—see §2.4.)
+2. **Simplicity**: Eliminates 5 entire subsystems (validators, Yuma, staking, per-subnet tokens, Taoflow emission).
+3. **Collusion immunity**: No validators means no collusion vector. Bittensor's Yuma Consensus resists collusion up to 50% of stake—an economic guarantee. This protocol's guarantee is mathematical.
+4. **Capital efficiency**: No staking requirement. No Alpha token speculation. Revenue goes directly to computation.
+5. **Integration**: Uses Kaspa's native KAS and existing consensus, rather than a purpose-built chain with 128+ fragmented token markets.
+
+### 8.3 What Bittensor Does That This Protocol Cannot (Yet)
+
+1. **Large model support**: Bittensor subnets serve LLMs, diffusion models, and other large architectures without proof overhead. This protocol is limited by zkML proof generation time—Phase 1 supports only small models.
+2. **Subjective tasks**: Tasks with genuinely subjective quality criteria (creative writing, art generation) are better served by Bittensor's validator model. This protocol requires evaluation criteria expressible as deterministic algorithms.
+3. **Network effect**: Bittensor has 128 subnets, thousands of miners and validators, and $2B+ market cap. This protocol starts from zero.
 
 ---
 
@@ -507,17 +571,25 @@ The Registry and Escrow vProgs need to communicate (e.g., Escrow queries Registr
 
 ### 11.1 Bittensor (TAO)
 
-Decentralized AI network using subnet architecture with validators and Yuma Consensus. The primary comparison target for this proposal. See §8.
+Decentralized AI network with 128 subnets, using validators and Yuma Consensus. Post-dTAO (Feb 2025) and Taoflow (Nov 2025), emissions are flow-based rather than root-validator-controlled. Subnet 2 (DSperse/Omron) operates a zkML proving network with 300M+ proofs. The primary comparison target for this proposal. See §8.
 
 ### 11.2 Ritual
 
-Decentralized AI compute with ONNX-based model serving. Uses optimistic execution with fraud proofs (opML) rather than ZK proofs. Faster but weaker security guarantees—relies on economic incentives and challenge periods rather than mathematical certainty.
+Modular verifiable AI compute platform. Ritual does **not** use a single proof system—it offers four verification mechanisms: zkML (via EZKL/Halo2), opML (fraud proofs), TEE (hardware enclaves), and probabilistic proof ML. Applications choose the verification level matching their needs. Ritual Chain (sovereign EVM-compatible L1 with "Symphony" consensus) is on private testnet as of early 2026; no mainnet or token yet. The "Infernet" off-chain compute layer (~8,000 nodes) is live on EVM chains.
 
 ### 11.3 Gensyn
 
-Decentralized ML training marketplace. Focused on training (not inference), using probabilistic verification of training progress. Complementary to this proposal (Gensyn trains models; this protocol serves them).
+Decentralized ML training marketplace ($43M Series A, a16z). Focused on training (not inference), using probabilistic Proof-of-Learning with ~99.9% confidence. $AI token launched Dec 2025. Complementary to this proposal (Gensyn trains models; this protocol serves them).
 
-### 11.4 EZKL / LuminAIR / DeepProve
+### 11.4 ORA Protocol
+
+Verifiable AI oracle on Ethereum mainnet. Uses opML (optimistic fraud proofs) with a Fraud Proof VM. Security depends on at least one honest verifier challenging incorrect results within the dispute window—economic, not cryptographic. Live in production.
+
+### 11.5 Sentient
+
+Model ownership and monetization protocol ($85M funding). Uses model fingerprinting (embedding key-response pairs via fine-tuning) to verify model identity and enforce royalties. Does not verify inference correctness—orthogonal to this proposal.
+
+### 11.6 EZKL / LuminAIR / DeepProve
 
 zkML frameworks that provide the proving infrastructure this protocol depends on. See Appendix A for a detailed comparison.
 
@@ -559,12 +631,11 @@ See `escrow-covenant-design.md` for the full Silverscript pseudocode design.
 | Component | Bittensor | Ethereum restaking (EigenLayer) | This Protocol |
 |-----------|-----------|-------------------------------|---------------|
 | Consensus mechanisms | 2 (NPoS + Yuma) | 2 (PoS + restaking) | 1 (GHOSTDAG) |
-| Token types | 2+ (TAO + Alphas) | 2+ (ETH + LSTs) | 1 (KAS) |
-| Validator roles | Subnet validators | AVS operators | **0** |
-| Staking requirements | Yes (TAO) | Yes (ETH/LST) | **No** |
+| Token types | 129+ (TAO + 128 Alphas) | 2+ (ETH + LSTs) | 1 (KAS) |
+| Validator roles | Up to 64 per subnet | AVS operators | **0** |
+| Staking requirements | Yes (TAO → Alpha) | Yes (ETH/LST) | **No** |
 | Smart contract complexity | Substrate pallets | Solidity contracts | Cairo vProgs |
-| Attack surface | Validator collusion, weight gaming, AMM manipulation | Slashing bugs, restaking cascade | Escrow timeout, PoW registration |
-| Lines of protocol code (estimated) | ~100k (Subtensor) | ~50k (EigenLayer core) | ~5k (two vProgs) |
+| Attack surface | Weight gaming, Alpha manipulation, liquidity fragmentation | Slashing bugs, restaking cascade | Escrow timeout, PoW registration |
 
 ---
 
@@ -589,3 +660,11 @@ See `escrow-covenant-design.md` for the full Silverscript pseudocode design.
 [9] Kaspa Contributors. "vProgs: Based Computation on Kaspa." GitHub, 2025.
 
 [10] ORA Protocol. "opML: Optimistic Machine Learning on Blockchain." arXiv:2401.17555, 2024.
+
+[11] A. South et al. "Verifiable evaluations of machine learning models using zkSNARKs." arXiv:2402.02675, 2024.
+
+[12] S. Qu et al. "zkGPT: An Efficient Non-interactive Zero-knowledge Proof Framework for LLM Inference." USENIX Security 2025.
+
+[13] Inference Labs. "DSperse (Omron) — Bittensor Subnet 2: Zero-Knowledge Machine Learning." 2025.
+
+[14] N. Garg et al. "Experimenting with Zero-Knowledge Proofs of Training." ePrint 2023/1345.
